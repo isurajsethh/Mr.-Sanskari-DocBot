@@ -16,6 +16,7 @@ import pikepdf
 import static_ffmpeg
 from aiohttp import web
 from PIL import Image, ImageOps
+from pyrogram import Client
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import RetryAfter, TimedOut
 from telegram.ext import (
@@ -29,9 +30,14 @@ from telegram.ext import (
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "8283878643"))
+API_ID = int(os.environ.get("API_ID", "0"))
+API_HASH = os.environ.get("API_HASH", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
+
 MAX_PAGES_PER_JOB = 120
 MAX_TARGET_BYTES = 48 * 1024 * 1024
+BOT_API_MAX_DOWNLOAD = 20 * 1024 * 1024
+BOT_API_MAX_UPLOAD = 50 * 1024 * 1024
 RENDER_WORKERS = 2
 
 A4_RECT = fitz.paper_rect("a4")
@@ -43,6 +49,7 @@ ADMINS: Dict[int, Dict[str, str]] = {
 }
 
 EXECUTOR = ThreadPoolExecutor(max_workers=RENDER_WORKERS)
+MT_CLIENT: Optional[Client] = None
 
 
 @dataclass
@@ -290,6 +297,46 @@ async def send_audio_with_retry(
             await asyncio.sleep(2.0 * attempt)
 
 
+async def download_video_any_size(
+    update: Update,
+    file_size: int,
+    in_vid: str,
+) -> None:
+    if 0 < file_size <= BOT_API_MAX_DOWNLOAD:
+        media = update.message.video or update.message.document
+        tg_file = await media.get_file()
+        await tg_file.download_to_drive(in_vid)
+        return
+
+    if MT_CLIENT is None or not API_ID or not API_HASH:
+        raise RuntimeError("20 MB se bade video ke liye API_ID aur API_HASH env vars zaroori hain.")
+    msg = await MT_CLIENT.get_messages(update.effective_chat.id, update.message.message_id)
+    downloaded = await MT_CLIENT.download_media(msg, file_name=in_vid)
+    if not downloaded:
+        raise RuntimeError("MTProto video download fail ho gaya.")
+
+
+async def upload_mp3_any_size(
+    update: Update,
+    out_mp3: str,
+    caption: str,
+) -> None:
+    mp3_size = os.path.getsize(out_mp3)
+    if mp3_size <= BOT_API_MAX_UPLOAD:
+        await send_audio_with_retry(update.message, out_mp3, "output_hq.mp3", caption)
+        return
+
+    if MT_CLIENT is None:
+        raise RuntimeError("50 MB se bade MP3 ke liye MTProto client active hona chahiye.")
+    clean_cap = caption.replace("<b>", "").replace("</b>", "").replace("<i>", "").replace("</i>", "")
+    await MT_CLIENT.send_audio(
+        chat_id=update.effective_chat.id,
+        audio=out_mp3,
+        file_name="output_hq.mp3",
+        caption=clean_cap,
+    )
+
+
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -394,7 +441,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "✨ <b>Mr. Sanskari DocBot</b>\n"
         "• <i>Photo → A4 Full-HD PDF</i> (no quality picker)\n"
         "• <i>PDF → HD Photos</i> (download/render first, then upload)\n"
-        "• <i>Video → High-Quality MP3</i> (download first, then upload)\n"
+        "• <i>Video → High-Quality MP3</i> (200MB+ MTProto ready)\n"
         "• <b>Zero-Storage:</b> <i>temp files deleted only after 100% completion</i>",
         parse_mode="HTML",
         reply_markup=start_keyboard(),
@@ -556,7 +603,6 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
     ext = "jpg" if target_bytes is not None else "png"
     out_dir = session.ensure_dir()
 
-    # STEP 1: Download/Render ALL pages first
     status_msg = await message.reply_text(
         f"📥 <b>Downloading & Rendering HD Pages</b>\n"
         f"Progress: <code>[{make_bar(0, total)}]</code> <b>0%</b>\n"
@@ -602,7 +648,6 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
                     pass
                 last_edit = now
 
-        # STEP 2: Upload ALL pages one-by-one with retry
         uploaded = 0
         u_start = time.monotonic()
         u_last = u_start
@@ -674,11 +719,12 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     status_msg = await update.message.reply_text("📥 <b>Downloading Video...</b>", parse_mode="HTML")
     try:
-        video = update.message.video or update.message.document
-        tg_file = await video.get_file()
+        media = update.message.video or update.message.document
+        file_size = getattr(media, "file_size", 0) or 0
         in_vid = os.path.join(work_dir, "input_video.mp4")
         out_mp3 = os.path.join(work_dir, "output_hq.mp3")
-        await tg_file.download_to_drive(in_vid)
+
+        await download_video_any_size(update, file_size, in_vid)
 
         if not await wait_if_paused(session):
             await status_msg.edit_text("⏹️ <b>Stopped & cleaned.</b>", parse_mode="HTML")
@@ -707,12 +753,8 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         size_mb = os.path.getsize(out_mp3) / (1024 * 1024)
-        await send_audio_with_retry(
-            update.message,
-            out_mp3,
-            "output_hq.mp3",
-            f"🎵 <b>High-Quality MP3 (320kbps)</b> • <i>{size_mb:.2f} MB</i>",
-        )
+        caption = f"🎵 <b>High-Quality MP3 (320kbps)</b> • <i>{size_mb:.2f} MB</i>"
+        await upload_mp3_any_size(update, out_mp3, caption)
         await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
     except Exception as e:
         await status_msg.edit_text(f"❌ <b>Error:</b> <code>{e}</code>", parse_mode="HTML")
@@ -874,6 +916,17 @@ async def run_all() -> None:
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
+    global MT_CLIENT
+    if API_ID and API_HASH:
+        MT_CLIENT = Client(
+            name=f"docbot_mt_{uuid.uuid4().hex[:6]}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            bot_token=BOT_TOKEN,
+            in_memory=True,
+        )
+        await MT_CLIENT.start()
+
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -905,6 +958,8 @@ async def run_all() -> None:
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
+        if MT_CLIENT is not None:
+            await MT_CLIENT.stop()
         await runner.cleanup()
 
 
