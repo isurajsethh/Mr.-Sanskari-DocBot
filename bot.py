@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -26,7 +27,7 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "8283878643"))
 PORT = int(os.environ.get("PORT", "10000"))
-MAX_PAGES_PER_JOB = 60
+MAX_PAGES_PER_JOB = 80
 MAX_TARGET_BYTES = 48 * 1024 * 1024  # Safe under Telegram 50 MB Bot API upload cap
 
 A4_RECT = fitz.paper_rect("a4")  # 595 x 842 pt
@@ -34,12 +35,11 @@ A4_RECT = fitz.paper_rect("a4")  # 595 x 842 pt
 
 @dataclass
 class UserSession:
-    mode: str = "idle"  # idle | photo_batch | wait_photo_size | wait_photo_lock_pwd | pdf_wait_pwd | wait_pdf_img_size | wait_pdf_out_size | wait_pdf_lock_pwd | wait_img_fmt_size
+    mode: str = "idle"
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     work_dir: str = ""
     photos: List[str] = field(default_factory=list)
     pdf_path: Optional[str] = None
-    pdf_password: Optional[str] = None
     target_bytes: Optional[int] = None
     img_format: str = "PNG"
     busy: bool = False
@@ -56,8 +56,8 @@ class UserSession:
         self.work_dir = ""
         self.photos.clear()
         self.pdf_path = None
-        self.pdf_password = None
         self.target_bytes = None
+        self.img_format = "PNG"
         self.mode = "idle"
         self.busy = False
         gc.collect()
@@ -70,6 +70,13 @@ def get_session(user_id: int) -> UserSession:
     if user_id not in SESSIONS:
         SESSIONS[user_id] = UserSession()
     return SESSIONS[user_id]
+
+
+def make_bar(current: int, total: int, width: int = 12) -> str:
+    if total <= 0:
+        return "░" * width
+    filled = int(width * current / total)
+    return "█" * filled + "░" * (width - filled)
 
 
 def parse_size_to_bytes(text: str) -> Optional[int]:
@@ -88,7 +95,7 @@ def parse_size_to_bytes(text: str) -> Optional[int]:
     return size
 
 
-def adjust_image_to_target(img_path: str, out_path: str, fmt: str, target_bytes: Optional[int]) -> str:
+def encode_image_bytes(im: Image.Image, fmt: str, target_bytes: Optional[int]) -> bytes:
     fmt_upper = fmt.upper()
     if fmt_upper == "JPG":
         pil_fmt = "JPEG"
@@ -97,79 +104,73 @@ def adjust_image_to_target(img_path: str, out_path: str, fmt: str, target_bytes:
     else:
         pil_fmt = "PNG"
 
+    if pil_fmt == "JPEG" and im.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        bg.paste(im, mask=im.split()[-1] if "A" in im.getbands() else None)
+        im = bg
+    elif pil_fmt == "PNG" and im.mode not in ("RGB", "RGBA", "L"):
+        im = im.convert("RGBA")
+
+    if target_bytes is None:
+        buf = io.BytesIO()
+        save_kwargs = {"optimize": True}
+        if pil_fmt in {"JPEG", "WEBP"}:
+            save_kwargs["quality"] = 95
+        im.save(buf, format=pil_fmt, **save_kwargs)
+        return buf.getvalue()
+
+    if pil_fmt in {"JPEG", "WEBP"}:
+        lo, hi = 15, 96
+        best: Optional[bytes] = None
+        for _ in range(6):
+            mid = (lo + hi) // 2
+            buf = io.BytesIO()
+            im.save(buf, format=pil_fmt, quality=mid, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= target_bytes:
+                best = data
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        scale = 0.88
+        cur = im
+        while best is None and scale >= 0.35:
+            cur = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            cur.save(buf, format=pil_fmt, quality=72, optimize=True)
+            if len(buf.getvalue()) <= target_bytes:
+                best = buf.getvalue()
+                break
+            scale -= 0.12
+        if best is None:
+            buf = io.BytesIO()
+            cur.save(buf, format=pil_fmt, quality=38, optimize=True)
+            best = buf.getvalue()
+        if len(best) < target_bytes and (target_bytes - len(best)) <= 2 * 1024 * 1024:
+            best = best + (b"\x00" * (target_bytes - len(best)))
+        return best
+
+    buf = io.BytesIO()
+    im.save(buf, format=pil_fmt, optimize=True)
+    data = buf.getvalue()
+    if target_bytes > len(data) and (target_bytes - len(data)) <= 2 * 1024 * 1024:
+        data = data + (b"\x00" * (target_bytes - len(data)))
+    return data
+
+
+def adjust_image_file(img_path: str, out_path: str, fmt: str, target_bytes: Optional[int]) -> str:
     with Image.open(img_path) as im:
         im = ImageOps.exif_transpose(im)
-        if pil_fmt == "JPEG" and im.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            bg.paste(im, mask=im.split()[-1] if "A" in im.getbands() else None)
-            im = bg
-        elif pil_fmt == "PNG" and im.mode not in ("RGB", "RGBA", "L"):
-            im = im.convert("RGBA")
-
-        if target_bytes is None:
-            save_kwargs = {"optimize": True}
-            if pil_fmt in {"JPEG", "WEBP"}:
-                save_kwargs["quality"] = 95
-            im.save(out_path, format=pil_fmt, **save_kwargs)
-            return out_path
-
-        # Shrink via binary search on quality/scale for lossy formats
-        if pil_fmt in {"JPEG", "WEBP"}:
-            lo, hi = 15, 96
-            best_bytes: Optional[bytes] = None
-            for _ in range(7):
-                mid = (lo + hi) // 2
-                buf = io.BytesIO()
-                im.save(buf, format=pil_fmt, quality=mid, optimize=True)
-                data = buf.getvalue()
-                if len(data) <= target_bytes:
-                    best_bytes = data
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-
-            # If still larger than target, downscale resolution slightly
-            scale = 0.9
-            cur = im
-            while best_bytes is None and scale >= 0.35:
-                w, h = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-                cur = im.resize((w, h), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                cur.save(buf, format=pil_fmt, quality=75, optimize=True)
-                if len(buf.getvalue()) <= target_bytes:
-                    best_bytes = buf.getvalue()
-                    break
-                scale -= 0.1
-
-            if best_bytes is None:
-                buf = io.BytesIO()
-                cur.save(buf, format=pil_fmt, quality=40, optimize=True)
-                best_bytes = buf.getvalue()
-
-            # Controlled safe padding if user asked slightly larger than current file
-            if len(best_bytes) < target_bytes and (target_bytes - len(best_bytes)) <= 2 * 1024 * 1024:
-                best_bytes = best_bytes + (b"\x00" * (target_bytes - len(best_bytes)))
-
-            with open(out_path, "wb") as f:
-                f.write(best_bytes)
-            return out_path
-
-        # PNG / other formats: save HD first, apply controlled padding only if requested slightly larger
-        buf = io.BytesIO()
-        im.save(buf, format=pil_fmt, optimize=True)
-        data = buf.getvalue()
-        if target_bytes > len(data) and (target_bytes - len(data)) <= 2 * 1024 * 1024:
-            data = data + (b"\x00" * (target_bytes - len(data)))
-        with open(out_path, "wb") as f:
-            f.write(data)
-        return out_path
+        data = encode_image_bytes(im, fmt, target_bytes)
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return out_path
 
 
 def build_a4_hd_pdf(photo_paths: List[str], out_pdf: str, target_bytes: Optional[int]) -> str:
     doc = fitz.open()
     for p in photo_paths[:MAX_PAGES_PER_JOB]:
         page = doc.new_page(width=A4_RECT.width, height=A4_RECT.height)
-        # Full-bleed A4 (0 margin)
         page.insert_image(A4_RECT, filename=p, keep_proportion=False)
 
     doc.save(out_pdf, garbage=4, deflate=True)
@@ -178,15 +179,13 @@ def build_a4_hd_pdf(photo_paths: List[str], out_pdf: str, target_bytes: Optional
     if target_bytes is not None:
         cur_size = os.path.getsize(out_pdf)
         if cur_size > target_bytes:
-            # Re-render pages at lower JPEG quality inside A4 to shrink
             src = fitz.open(out_pdf)
             dst = fitz.open()
-            quality = 75
             for page in src:
                 pix = page.get_pixmap(dpi=180, alpha=False)
                 img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                 buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=quality, optimize=True)
+                img.save(buf, format="JPEG", quality=75, optimize=True)
                 np = dst.new_page(width=A4_RECT.width, height=A4_RECT.height)
                 np.insert_image(A4_RECT, stream=buf.getvalue(), keep_proportion=False)
             tmp_shrink = out_pdf + ".shrink.pdf"
@@ -195,7 +194,6 @@ def build_a4_hd_pdf(photo_paths: List[str], out_pdf: str, target_bytes: Optional
             src.close()
             os.replace(tmp_shrink, out_pdf)
         elif cur_size < target_bytes and (target_bytes - cur_size) <= 15 * 1024 * 1024:
-            # Non-destructive trailing comment padding for approximate target size
             with open(out_pdf, "ab") as f:
                 f.write(b"\n% " + (b"0" * (target_bytes - cur_size - 3)))
     return out_pdf
@@ -203,10 +201,7 @@ def build_a4_hd_pdf(photo_paths: List[str], out_pdf: str, target_bytes: Optional
 
 def lock_pdf(in_pdf: str, out_pdf: str, password: str) -> str:
     with pikepdf.open(in_pdf) as pdf:
-        pdf.save(
-            out_pdf,
-            encryption=pikepdf.Encryption(user=password, owner=password, R=6),
-        )
+        pdf.save(out_pdf, encryption=pikepdf.Encryption(user=password, owner=password, R=6))
     return out_pdf
 
 
@@ -217,35 +212,19 @@ def unlock_pdf(in_pdf: str, out_pdf: str, password: Optional[str]) -> str:
     return out_pdf
 
 
-def render_pdf_hd_pages(pdf_path: str, out_dir: str, fmt: str, target_bytes: Optional[int]) -> List[str]:
-    doc = fitz.open(pdf_path)
-    paths: List[str] = []
-    zoom = 300 / 72  # Always Full HD 300 DPI
-    mat = fitz.Matrix(zoom, zoom)
-    ext = "jpg" if fmt.upper() in {"JPG", "JPEG"} else fmt.lower()
-    for idx, page in enumerate(doc, start=1):
-        if idx > MAX_PAGES_PER_JOB:
-            break
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        raw_path = os.path.join(out_dir, f"raw_p{idx}.png")
-        pix.save(raw_path)
-        final_path = os.path.join(out_dir, f"page_{idx}.{ext}")
-        adjust_image_to_target(raw_path, final_path, fmt, target_bytes)
-        paths.append(final_path)
-    doc.close()
-    return paths
-
-
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("Photo -> A4 HD PDF", callback_data="mode_photo_pdf"),
-                InlineKeyboardButton("PDF -> HD Photos", callback_data="mode_pdf_img"),
+                InlineKeyboardButton("📸 Photo to A4 HD PDF", callback_data="mode_photo_pdf"),
+                InlineKeyboardButton("🖼️ PDF to HD Photos", callback_data="mode_pdf_img"),
             ],
             [
-                InlineKeyboardButton("Image Convert + Size", callback_data="mode_img_conv"),
-                InlineKeyboardButton("Clear Temp", callback_data="clear_all"),
+                InlineKeyboardButton("🔄 Image Convert + Size", callback_data="mode_img_conv"),
+                InlineKeyboardButton("🔒 Lock PDF", callback_data="mode_lock_only"),
+            ],
+            [
+                InlineKeyboardButton("🧹 Clear Temp", callback_data="clear_all"),
             ],
         ]
     )
@@ -255,8 +234,8 @@ def batch_keyboard(count: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(f"Aur Page Jode ({count})", callback_data="batch_add"),
-                InlineKeyboardButton("Direct PDF Banaye", callback_data="batch_done"),
+                InlineKeyboardButton(f"➕ Aur Page Jode ({count})", callback_data="batch_add"),
+                InlineKeyboardButton("📄 Direct PDF Banaye", callback_data="batch_done"),
             ]
         ]
     )
@@ -266,8 +245,8 @@ def lock_choice_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("PDF Lock Kare", callback_data="final_lock"),
-                InlineKeyboardButton("Direct PDF", callback_data="final_direct"),
+                InlineKeyboardButton("🔐 PDF Lock Kare", callback_data="final_lock"),
+                InlineKeyboardButton("📤 Direct PDF", callback_data="final_direct"),
             ]
         ]
     )
@@ -290,18 +269,21 @@ def img_format_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def is_owner(user_id: Optional[int]) -> bool:
+    return bool(user_id and user_id == OWNER_ID)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if OWNER_ID and user.id != OWNER_ID:
+    if not is_owner(update.effective_user.id):
         return
-    session = get_session(user.id)
+    session = get_session(update.effective_user.id)
     session.cleanup()
     await update.message.reply_text(
-        "<b>Mr. Sanskari DocBot</b>\n"
-        "• Photo → A4 Full-HD PDF (no quality picker)\n"
-        "• PDF → HD Photos (auto password prompt if locked)\n"
-        "• Manual Size (KB/MB) + Final Lock / Direct PDF\n"
-        "• Zero-Storage: temp files auto-deleted after every job",
+        "✨ <b>Mr. Sanskari DocBot</b>\n"
+        "• <i>Photo → A4 Full-HD PDF</i> (no quality picker)\n"
+        "• <i>PDF → HD Photos</i> (auto password prompt if locked)\n"
+        "• <i>Manual Size (KB/MB)</i> + Final <b>Lock / Direct PDF</b>\n"
+        "• <b>Zero-Storage:</b> <i>temp files auto-deleted after every job</i>",
         parse_mode="HTML",
         reply_markup=start_keyboard(),
     )
@@ -309,15 +291,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    user = query.from_user
-    if OWNER_ID and user.id != OWNER_ID:
+    if not is_owner(query.from_user.id):
         await query.answer()
         return
     await query.answer()
-    session = get_session(user.id)
+    session = get_session(query.from_user.id)
     data = query.data
 
-    # Auto-remove buttons on click to prevent double-clicks
+    # Auto-remove buttons on click
     try:
         await query.edit_message_reply_markup(reply_markup=None)
     except Exception:
@@ -325,51 +306,58 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "clear_all":
         session.cleanup()
-        await query.message.reply_text("Temp files cleared.", reply_markup=start_keyboard())
+        await query.message.reply_text("🧹 <b>Temp files cleared.</b>", parse_mode="HTML", reply_markup=start_keyboard())
     elif data == "mode_photo_pdf":
         session.cleanup()
         session.mode = "photo_batch"
         session.ensure_dir()
-        await query.message.reply_text("Photo bhejein (A4 HD batch shuru).")
+        await query.message.reply_text("📸 <b>Photo bhejein</b> <i>(A4 Full-HD batch shuru)</i>.", parse_mode="HTML")
     elif data == "mode_pdf_img":
         session.cleanup()
-        session.mode = "pdf_wait_pwd"
+        session.mode = "pdf_to_img_wait_file"
         session.ensure_dir()
-        await query.message.reply_text("PDF file bhejein.")
+        await query.message.reply_text("📄 <b>PDF file bhejein</b> <i>(locked ho to password auto poochhega)</i>.", parse_mode="HTML")
+    elif data == "mode_lock_only":
+        session.cleanup()
+        session.mode = "lock_only_wait_file"
+        session.ensure_dir()
+        await query.message.reply_text("🔒 <b>PDF file bhejein</b> <i>jisko lock karna hai</i>.", parse_mode="HTML")
     elif data == "mode_img_conv":
         session.cleanup()
-        session.mode = "wait_img_fmt_size"
+        session.mode = "wait_img_fmt"
         session.ensure_dir()
-        await query.message.reply_text("Format chunein:", reply_markup=img_format_keyboard())
+        await query.message.reply_text("🔄 <b>Format chunein:</b>", parse_mode="HTML", reply_markup=img_format_keyboard())
     elif data.startswith("fmt_"):
         session.img_format = data.split("_", 1)[1]
+        session.mode = "wait_img_fmt_file"
         await query.message.reply_text(
-            f"Format: <b>{session.img_format}</b>. Ab photo bhejein.",
+            f"✨ Format: <b>{session.img_format}</b>. <i>Ab photo bhejein.</i>",
             parse_mode="HTML",
         )
     elif data == "batch_add":
         session.mode = "photo_batch"
-        await query.message.reply_text(f"Agla photo bhejein (Current: {len(session.photos)}).")
+        await query.message.reply_text(f"➕ Agla photo bhejein <i>(Current: {len(session.photos)})</i>.", parse_mode="HTML")
     elif data == "batch_done":
         if not session.photos:
-            await query.message.reply_text("Koi photo nahi mila. Pehle photo bhejein.")
+            await query.message.reply_text("<i>Koi photo nahi mila. Pehle photo bhejein.</i>", parse_mode="HTML")
             return
         session.mode = "wait_photo_size"
         await query.message.reply_text(
-            "Target size daalein (jaise <code>60kb</code>, <code>2mb</code>, <code>12mb</code>, ya <code>Skip</code>):",
+            "📏 <b>Target size daalein</b> <i>(jaise <code>60kb</code>, <code>2mb</code>, <code>12mb</code>, ya <code>Skip</code>)</i>:",
             parse_mode="HTML",
         )
     elif data == "final_direct":
         await deliver_final_pdf(query.message, session, password=None)
     elif data == "final_lock":
         session.mode = "wait_photo_lock_pwd"
-        await query.message.reply_text("PDF lock karne ke liye password bhejein:")
+        await query.message.reply_text("🔐 <b>PDF lock karne ke liye password bhejein:</b>", parse_mode="HTML")
 
 
 async def deliver_final_pdf(message, session: UserSession, password: Optional[str]) -> None:
     if session.busy or not session.photos:
         return
     session.busy = True
+    status_msg = await message.reply_text("⚡ <b>Processing A4 Full-HD PDF...</b>", parse_mode="HTML")
     try:
         out_pdf = os.path.join(session.work_dir, "output_a4_hd.pdf")
         build_a4_hd_pdf(session.photos, out_pdf, session.target_bytes)
@@ -383,17 +371,89 @@ async def deliver_final_pdf(message, session: UserSession, password: Optional[st
             await message.reply_document(
                 document=f,
                 filename=os.path.basename(send_path),
-                caption=f"A4 HD PDF ({size_kb:.1f} KB)",
+                caption=f"✨ <b>A4 Full-HD PDF</b> • <i>{size_kb:.1f} KB</i>",
+                parse_mode="HTML",
             )
+        await status_msg.edit_text("✅ <b>Done!</b> <i>Zero-Storage: Temp files permanently deleted.</i>", parse_mode="HTML")
     finally:
         session.cleanup()
 
 
+async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optional[int]) -> None:
+    session.busy = True
+    doc = fitz.open(session.pdf_path)
+    total = min(len(doc), MAX_PAGES_PER_JOB)
+    zoom = 300 / 72  # Always Full HD 300 DPI
+    mat = fitz.Matrix(zoom, zoom)
+
+    status_msg = await message.reply_text(
+        f"⚡ <b>Live Processing: PDF to HD Photos</b>\n"
+        f"Progress: <code>[{make_bar(0, total)}]</code> <b>0%</b>\n"
+        f"📄 Page: <b>0/{total}</b> • 🎯 <i>300 DPI HD</i>\n"
+        f"🛡️ <i>Zero-Storage: Auto-Delete Active</i>",
+        parse_mode="HTML",
+    )
+
+    t0 = time.monotonic()
+    last_edit = t0
+    sent_bytes = 0
+
+    try:
+        for idx in range(total):
+            page = doc[idx]
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            data = encode_image_bytes(img, "PNG", target_bytes)
+            sent_bytes += len(data)
+
+            bio = io.BytesIO(data)
+            bio.name = f"page_{idx+1}_of_{total}.png"
+            await message.reply_document(
+                document=bio,
+                filename=bio.name,
+                caption=f"📄 <b>Page {idx+1}/{total}</b> • <i>HD PNG ({len(data)/1024:.1f} KB)</i>",
+                parse_mode="HTML",
+            )
+
+            now = time.monotonic()
+            if (now - last_edit >= 1.5) or (idx + 1 == total):
+                elapsed = max(0.01, now - t0)
+                pct = int(((idx + 1) / total) * 100)
+                speed_mb = (sent_bytes / (1024 * 1024)) / elapsed
+                per_page = elapsed / (idx + 1)
+                eta = int(per_page * (total - (idx + 1)))
+                try:
+                    await status_msg.edit_text(
+                        f"⚡ <b>Live Processing: PDF to HD Photos</b>\n"
+                        f"Progress: <code>[{make_bar(idx+1, total)}]</code> <b>{pct}%</b>\n"
+                        f"📄 Page: <b>{idx+1}/{total}</b> • 🎯 <i>300 DPI HD</i>\n"
+                        f"🚀 Speed: <b>{speed_mb:.2f} MB/s</b> • ⏱️ ETA: <b>{eta}s</b>\n"
+                        f"🛡️ <i>Zero-Storage: Auto-Delete Active</i>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+                last_edit = now
+
+            await asyncio.sleep(0.08)
+
+        try:
+            await status_msg.edit_text(
+                f"✅ <b>Sabhi {total} Pages Full-HD PNG mein bhej diye gaye!</b>\n"
+                f"🧹 <i>Zero-Storage: Temp files permanently deleted.</i>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    finally:
+        doc.close()
+        session.cleanup()
+
+
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if OWNER_ID and user.id != OWNER_ID:
+    if not is_owner(update.effective_user.id):
         return
-    session = get_session(user.id)
+    session = get_session(update.effective_user.id)
     if session.busy:
         return
     work_dir = session.ensure_dir()
@@ -402,11 +462,11 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     local_path = os.path.join(work_dir, f"img_{len(session.photos)+1}_{uuid.uuid4().hex[:6]}.jpg")
     await tg_file.download_to_drive(local_path)
 
-    if session.mode == "wait_img_fmt_size":
+    if session.mode == "wait_img_fmt_file":
         session.photos = [local_path]
-        session.mode = "wait_photo_size"
+        session.mode = "wait_photo_size_img"
         await update.message.reply_text(
-            "Target size daalein (jaise <code>60kb</code>, <code>500kb</code>, <code>12mb</code>, ya <code>Skip</code>):",
+            "📏 <b>Target size daalein</b> <i>(jaise <code>60kb</code>, <code>500kb</code>, <code>12mb</code>, ya <code>Skip</code>)</i>:",
             parse_mode="HTML",
         )
         return
@@ -414,20 +474,21 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session.mode = "photo_batch"
     session.photos.append(local_path)
     await update.message.reply_text(
-        f"Page {len(session.photos)} added.",
+        f"✅ <b>Page {len(session.photos)} added.</b>",
+        parse_mode="HTML",
         reply_markup=batch_keyboard(len(session.photos)),
     )
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if OWNER_ID and user.id != OWNER_ID:
+    if not is_owner(update.effective_user.id):
         return
-    session = get_session(user.id)
+    session = get_session(update.effective_user.id)
     doc = update.message.document
     if not doc.file_name.lower().endswith(".pdf"):
         return
 
+    prev_mode = session.mode
     session.cleanup()
     work_dir = session.ensure_dir()
     pdf_path = os.path.join(work_dir, "input.pdf")
@@ -435,48 +496,69 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await tg_file.download_to_drive(pdf_path)
     session.pdf_path = pdf_path
 
-    # Check if encrypted
+    if prev_mode == "lock_only_wait_file":
+        session.mode = "lock_only_wait_pwd"
+        await update.message.reply_text("🔒 <b>Password bhejein</b> <i>is PDF ko lock karne ke liye:</i>", parse_mode="HTML")
+        return
+
     try:
         with pikepdf.open(pdf_path):
             session.mode = "wait_pdf_img_size"
             await update.message.reply_text(
-                "Har page ke HD photo ka target size daalein (jaise <code>60kb</code>, <code>2mb</code>, ya <code>Skip</code>):",
+                "📏 <b>Har page ke HD photo ka target size daalein</b> <i>(jaise <code>60kb</code>, <code>2mb</code>, ya <code>Skip</code>)</i>:",
                 parse_mode="HTML",
             )
     except pikepdf.PasswordError:
         session.mode = "pdf_wait_pwd"
-        await update.message.reply_text("Yeh PDF password-protected hai. Password daalein:")
+        await update.message.reply_text("🔐 <b>Yeh PDF password-protected hai.</b> <i>Password daalein:</i>", parse_mode="HTML")
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if OWNER_ID and user.id != OWNER_ID:
+    if not is_owner(update.effective_user.id):
         return
-    session = get_session(user.id)
+    session = get_session(update.effective_user.id)
     text = (update.message.text or "").strip()
 
     if session.mode == "wait_photo_size":
         parsed = parse_size_to_bytes(text)
         if parsed == -1:
-            await update.message.reply_text("Valid size daalein (e.g. 60kb, 2mb, 12mb, ya Skip).")
+            await update.message.reply_text("<i>Valid size daalein (e.g. 60kb, 2mb, 12mb, ya Skip).</i>", parse_mode="HTML")
             return
         session.target_bytes = parsed
-        if len(session.photos) == 1 and session.img_format != "PNG":
-            session.busy = True
-            try:
-                out_img = os.path.join(session.work_dir, f"converted.{session.img_format.lower()}")
-                adjust_image_to_target(session.photos[0], out_img, session.img_format, session.target_bytes)
-                with open(out_img, "rb") as f:
-                    await update.message.reply_document(document=f, filename=os.path.basename(out_img))
-            finally:
-                session.cleanup()
-            return
-
         session.mode = "wait_photo_lock_pwd"
-        await update.message.reply_text("Final step:", reply_markup=lock_choice_keyboard())
+        await update.message.reply_text("🔐 <b>Final step:</b>", parse_mode="HTML", reply_markup=lock_choice_keyboard())
+
+    elif session.mode == "wait_photo_size_img":
+        parsed = parse_size_to_bytes(text)
+        if parsed == -1:
+            await update.message.reply_text("<i>Valid size daalein (e.g. 60kb, 2mb, 12mb, ya Skip).</i>", parse_mode="HTML")
+            return
+        session.busy = True
+        try:
+            out_img = os.path.join(session.work_dir, f"converted.{session.img_format.lower()}")
+            adjust_image_file(session.photos[0], out_img, session.img_format, parsed)
+            with open(out_img, "rb") as f:
+                await update.message.reply_document(
+                    document=f,
+                    filename=os.path.basename(out_img),
+                    caption=f"✨ <b>{session.img_format}</b> • <i>{os.path.getsize(out_img)/1024:.1f} KB</i>",
+                    parse_mode="HTML",
+                )
+        finally:
+            session.cleanup()
 
     elif session.mode == "wait_photo_lock_pwd":
         await deliver_final_pdf(update.message, session, password=text)
+
+    elif session.mode == "lock_only_wait_pwd":
+        session.busy = True
+        try:
+            out_pdf = os.path.join(session.work_dir, "locked.pdf")
+            lock_pdf(session.pdf_path, out_pdf, text)
+            with open(out_pdf, "rb") as f:
+                await update.message.reply_document(document=f, filename="locked.pdf", caption="🔒 <b>PDF Locked!</b>", parse_mode="HTML")
+        finally:
+            session.cleanup()
 
     elif session.mode == "pdf_wait_pwd":
         unlocked_path = os.path.join(session.work_dir, "unlocked.pdf")
@@ -485,31 +567,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             session.pdf_path = unlocked_path
             session.mode = "wait_pdf_img_size"
             await update.message.reply_text(
-                "PDF unlocked! Har page ke HD photo ka target size daalein (jaise <code>60kb</code>, <code>2mb</code>, ya <code>Skip</code>):",
+                "🔓 <b>PDF unlocked!</b> <i>Har page ke HD photo ka target size daalein (jaise <code>60kb</code>, <code>2mb</code>, ya <code>Skip</code>):</i>",
                 parse_mode="HTML",
             )
         except pikepdf.PasswordError:
-            await update.message.reply_text("Galat password. Dobara password daalein:")
+            await update.message.reply_text("❌ <b>Galat password.</b> <i>Dobara password daalein:</i>", parse_mode="HTML")
 
     elif session.mode == "wait_pdf_img_size":
         parsed = parse_size_to_bytes(text)
         if parsed == -1:
-            await update.message.reply_text("Valid size daalein (e.g. 60kb, 2mb, ya Skip).")
+            await update.message.reply_text("<i>Valid size daalein (e.g. 60kb, 2mb, ya Skip).</i>", parse_mode="HTML")
             return
-        session.busy = True
-        try:
-            img_paths = render_pdf_hd_pages(session.pdf_path, session.work_dir, "PNG", parsed)
-            total = len(img_paths)
-            for idx, p in enumerate(img_paths, start=1):
-                with open(p, "rb") as f:
-                    await update.message.reply_document(
-                        document=f,
-                        filename=f"page_{idx}_of_{total}.png",
-                        caption=f"Page {idx}/{total} (HD)",
-                    )
-                await asyncio.sleep(0.25)
-        finally:
-            session.cleanup()
+        await send_pdf_pages_fast(update.message, session, parsed)
 
 
 async def health_handler(request: web.Request) -> web.Response:
@@ -520,7 +589,6 @@ async def run_all() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN missing")
 
-    # Single HTTP server binding Render's $PORT for UptimeRobot /health checks
     web_app = web.Application()
     web_app.router.add_get("/health", health_handler)
     runner = web.AppRunner(web_app)
