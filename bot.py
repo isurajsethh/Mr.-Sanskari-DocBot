@@ -17,6 +17,7 @@ import static_ffmpeg
 from aiohttp import web
 from PIL import Image, ImageOps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -229,6 +230,64 @@ def unlock_pdf(in_pdf: str, out_pdf: str, password: Optional[str]) -> str:
     with pikepdf.open(in_pdf, **kwargs) as pdf:
         pdf.save(out_pdf)
     return out_pdf
+
+
+async def send_doc_with_retry(
+    message,
+    file_path: str,
+    filename: str,
+    caption: str,
+    retries: int = 3,
+) -> None:
+    for attempt in range(1, retries + 1):
+        try:
+            with open(file_path, "rb") as f:
+                await message.reply_document(
+                    document=f,
+                    filename=filename,
+                    caption=caption,
+                    parse_mode="HTML",
+                    read_timeout=180,
+                    write_timeout=180,
+                    connect_timeout=60,
+                    pool_timeout=60,
+                )
+            return
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1.0)
+        except TimedOut:
+            if attempt == retries:
+                raise
+            await asyncio.sleep(2.0 * attempt)
+
+
+async def send_audio_with_retry(
+    message,
+    file_path: str,
+    filename: str,
+    caption: str,
+    retries: int = 3,
+) -> None:
+    for attempt in range(1, retries + 1):
+        try:
+            with open(file_path, "rb") as f:
+                await message.reply_audio(
+                    audio=f,
+                    filename=filename,
+                    caption=caption,
+                    parse_mode="HTML",
+                    read_timeout=180,
+                    write_timeout=180,
+                    connect_timeout=60,
+                    pool_timeout=60,
+                )
+            return
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1.0)
+        except TimedOut:
+            if attempt == retries:
+                raise
+            await asyncio.sleep(2.0 * attempt)
 
 
 def start_keyboard() -> InlineKeyboardMarkup:
@@ -471,13 +530,12 @@ async def deliver_final_pdf(message, session: UserSession, password: Optional[st
 
         await status_msg.edit_text("📤 <b>Uploading A4 Full-HD PDF...</b>", parse_mode="HTML")
         size_kb = os.path.getsize(send_path) / 1024
-        with open(send_path, "rb") as f:
-            await message.reply_document(
-                document=f,
-                filename=os.path.basename(send_path),
-                caption=f"✨ <b>A4 Full-HD PDF</b> • <i>{size_kb:.1f} KB</i>",
-                parse_mode="HTML",
-            )
+        await send_doc_with_retry(
+            message,
+            send_path,
+            os.path.basename(send_path),
+            f"✨ <b>A4 Full-HD PDF</b> • <i>{size_kb:.1f} KB</i>",
+        )
         await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
     except Exception as e:
         await status_msg.edit_text(f"❌ <b>Error:</b> <code>{e}</code>", parse_mode="HTML")
@@ -494,11 +552,11 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
     with fitz.open(session.pdf_path) as doc:
         total = min(len(doc), MAX_PAGES_PER_JOB)
 
-    dpi = 200 if total > 20 else 240
+    dpi = 180 if total > 20 else 220
     ext = "jpg" if target_bytes is not None else "png"
     out_dir = session.ensure_dir()
 
-    # STEP 1: Download/Render ALL pages to disk files first (low RAM, no crash)
+    # STEP 1: Download/Render ALL pages first
     status_msg = await message.reply_text(
         f"📥 <b>Downloading & Rendering HD Pages</b>\n"
         f"Progress: <code>[{make_bar(0, total)}]</code> <b>0%</b>\n"
@@ -544,7 +602,7 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
                     pass
                 last_edit = now
 
-        # STEP 2: Upload ONLY after 100% rendered
+        # STEP 2: Upload ALL pages one-by-one with retry
         uploaded = 0
         u_start = time.monotonic()
         u_last = u_start
@@ -567,13 +625,12 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
                 continue
 
             size_kb = os.path.getsize(p_path) / 1024
-            with open(p_path, "rb") as f:
-                await message.reply_document(
-                    document=f,
-                    filename=f"page_{idx}_of_{total}.{ext}",
-                    caption=f"📄 <b>Page {idx}/{total}</b> • <i>{size_kb:.1f} KB</i>",
-                    parse_mode="HTML",
-                )
+            await send_doc_with_retry(
+                message,
+                p_path,
+                f"page_{idx}_of_{total}.{ext}",
+                f"📄 <b>Page {idx}/{total}</b> • <i>{size_kb:.1f} KB</i>",
+            )
             uploaded = idx
             session.progress_text = f"Uploading: {uploaded}/{total}"
 
@@ -650,13 +707,12 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         size_mb = os.path.getsize(out_mp3) / (1024 * 1024)
-        with open(out_mp3, "rb") as f:
-            await update.message.reply_audio(
-                audio=f,
-                filename="output_hq.mp3",
-                caption=f"🎵 <b>High-Quality MP3 (320kbps)</b> • <i>{size_mb:.2f} MB</i>",
-                parse_mode="HTML",
-            )
+        await send_audio_with_retry(
+            update.message,
+            out_mp3,
+            "output_hq.mp3",
+            f"🎵 <b>High-Quality MP3 (320kbps)</b> • <i>{size_mb:.2f} MB</i>",
+        )
         await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
     except Exception as e:
         await status_msg.edit_text(f"❌ <b>Error:</b> <code>{e}</code>", parse_mode="HTML")
@@ -757,13 +813,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             out_img = os.path.join(session.work_dir, f"converted.{session.img_format.lower()}")
             adjust_image_file(session.photos[0], out_img, session.img_format, parsed)
             await status_msg.edit_text("📤 <b>Uploading Converted Image...</b>", parse_mode="HTML")
-            with open(out_img, "rb") as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(out_img),
-                    caption=f"✨ <b>{session.img_format}</b> • <i>{os.path.getsize(out_img)/1024:.1f} KB</i>",
-                    parse_mode="HTML",
-                )
+            await send_doc_with_retry(
+                update.message,
+                out_img,
+                os.path.basename(out_img),
+                f"✨ <b>{session.img_format}</b> • <i>{os.path.getsize(out_img)/1024:.1f} KB</i>",
+            )
             await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
         finally:
             session.cleanup()
@@ -778,8 +833,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             out_pdf = os.path.join(session.work_dir, "locked.pdf")
             lock_pdf(session.pdf_path, out_pdf, text)
             await status_msg.edit_text("📤 <b>Uploading Locked PDF...</b>", parse_mode="HTML")
-            with open(out_pdf, "rb") as f:
-                await update.message.reply_document(document=f, filename="locked.pdf", caption="🔒 <b>PDF Locked!</b>", parse_mode="HTML")
+            await send_doc_with_retry(update.message, out_pdf, "locked.pdf", "🔒 <b>PDF Locked!</b>")
             await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
         finally:
             session.cleanup()
@@ -820,7 +874,15 @@ async def run_all() -> None:
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .read_timeout(180)
+        .write_timeout(180)
+        .connect_timeout(60)
+        .pool_timeout(60)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pause", cmd_pause))
