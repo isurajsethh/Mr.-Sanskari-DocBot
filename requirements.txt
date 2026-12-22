@@ -4,3 +4,5 @@ Pillow==10.4.0
 pikepdf
 aiohttp==3.10.10
 static-ffmpeg
+pyrofork
+tgcrypto
