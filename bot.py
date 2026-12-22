@@ -33,9 +33,11 @@ MAX_TARGET_BYTES = 48 * 1024 * 1024
 
 A4_RECT = fitz.paper_rect("a4")
 
-# Admin registry: {user_id: {"name": str, "username": str}}
+# Permanent admin registry (hardcoded in source)
 ADMINS: Dict[int, Dict[str, str]] = {
-    OWNER_ID: {"name": "Owner", "username": "isurajsethh"}
+    OWNER_ID: {"name": "Owner", "username": "isurajsethh"},
+    5472053812: {"name": "Admin 1", "username": ""},
+    7799724380: {"name": "Admin 2", "username": ""},
 }
 
 
@@ -88,10 +90,6 @@ def get_session(user_id: int) -> UserSession:
 
 def is_authorized(user_id: Optional[int]) -> bool:
     return bool(user_id and (user_id == OWNER_ID or user_id in ADMINS))
-
-
-def is_owner(user_id: Optional[int]) -> bool:
-    return bool(user_id and user_id == OWNER_ID)
 
 
 def make_bar(current: int, total: int, width: int = 12) -> str:
@@ -294,16 +292,27 @@ def img_format_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def format_admins_boxes() -> List[str]:
+async def format_admins_boxes(context: ContextTypes.DEFAULT_TYPE) -> List[str]:
     boxes: List[str] = []
     for idx, (uid, info) in enumerate(ADMINS.items(), start=1):
-        uname = f"@{info['username']}" if info.get("username") else "N/A"
+        name = info.get("name") or "User"
+        uname = info.get("username") or ""
+        if not uname or name.startswith("Admin "):
+            try:
+                chat = await context.bot.get_chat(uid)
+                name = chat.full_name or name
+                uname = chat.username or uname
+                info["name"] = name
+                info["username"] = uname
+            except Exception:
+                pass
+        uname_fmt = f"@{uname}" if uname else "N/A"
         role = "Owner" if uid == OWNER_ID else "Admin"
         boxes.append(
             f"╭─────────────────╮\n"
             f"│ <b>Serial ID:</b> #{idx} ({role})\n"
-            f"│ <b>Name:</b> {info.get('name', 'User')}\n"
-            f"│ <b>Username:</b> {uname}\n"
+            f"│ <b>Name:</b> {name}\n"
+            f"│ <b>Username:</b> {uname_fmt}\n"
             f"│ <b>Numeric ID:</b> <code>{uid}</code>\n"
             f"╰─────────────────╯"
         )
@@ -373,42 +382,6 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("⏹️ <b>Stopping task & clearing temp files...</b>", parse_mode="HTML")
 
 
-async def cmd_addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_owner(update.effective_user.id):
-        return
-    session = get_session(update.effective_user.id)
-    if context.args:
-        raw = context.args[0].strip()
-        if raw.isdigit():
-            uid = int(raw)
-            name, uname = "Admin", ""
-            try:
-                chat = await context.bot.get_chat(uid)
-                name = chat.full_name or "Admin"
-                uname = chat.username or ""
-            except Exception:
-                pass
-            ADMINS[uid] = {"name": name, "username": uname}
-            await update.message.reply_text(f"✅ <b>Admin added:</b> <code>{uid}</code>", parse_mode="HTML")
-            return
-    session.mode = "wait_add_admin_id"
-    await update.message.reply_text("➕ <b>New admin ka numeric ID bhejein:</b>", parse_mode="HTML")
-
-
-async def cmd_removeadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_owner(update.effective_user.id):
-        return
-    entries = list(ADMINS.items())
-    lines = ["🗑️ <b>Admin List (Remove karne ke liye serial number bhejein):</b>\n"]
-    for idx, (uid, info) in enumerate(entries, start=1):
-        role = "Owner" if uid == OWNER_ID else "Admin"
-        uname = f"@{info['username']}" if info.get("username") else "N/A"
-        lines.append(f"{idx}. <b>{info.get('name', 'User')}</b> ({uname}) — <code>{uid}</code> [{role}]")
-    session = get_session(update.effective_user.id)
-    session.mode = "wait_remove_admin_serial"
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not is_authorized(query.from_user.id):
@@ -424,7 +397,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         pass
 
     if data == "show_admins":
-        boxes = format_admins_boxes()
+        boxes = await format_admins_boxes(context)
         await query.message.reply_text(
             "👥 <b>Admins List</b>\n\n" + "\n\n".join(boxes),
             parse_mode="HTML",
@@ -713,37 +686,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session = get_session(update.effective_user.id)
     text = (update.message.text or "").strip()
 
-    if session.mode == "wait_add_admin_id" and is_owner(update.effective_user.id):
-        session.mode = "idle"
-        if not text.isdigit():
-            await update.message.reply_text("❌ <b>Valid numeric ID bhejein.</b>", parse_mode="HTML")
-            return
-        uid = int(text)
-        name, uname = "Admin", ""
-        try:
-            chat = await context.bot.get_chat(uid)
-            name = chat.full_name or "Admin"
-            uname = chat.username or ""
-        except Exception:
-            pass
-        ADMINS[uid] = {"name": name, "username": uname}
-        await update.message.reply_text(f"✅ <b>Admin added:</b> <code>{uid}</code>", parse_mode="HTML")
-        return
-
-    if session.mode == "wait_remove_admin_serial" and is_owner(update.effective_user.id):
-        session.mode = "idle"
-        entries = list(ADMINS.items())
-        if not text.isdigit() or not (1 <= int(text) <= len(entries)):
-            await update.message.reply_text("❌ <b>Valid serial number bhejein.</b>", parse_mode="HTML")
-            return
-        uid, _ = entries[int(text) - 1]
-        if uid == OWNER_ID:
-            await update.message.reply_text("⚠️ <b>Owner remove nahi ho sakta.</b>", parse_mode="HTML")
-            return
-        ADMINS.pop(uid, None)
-        await update.message.reply_text(f"🗑️ <b>Admin removed:</b> <code>{uid}</code>", parse_mode="HTML")
-        return
-
     if session.mode == "wait_photo_size":
         parsed = parse_size_to_bytes(text)
         if parsed == -1:
@@ -827,8 +769,6 @@ async def run_all() -> None:
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("stop", cmd_stop))
-    app.add_handler(CommandHandler("addadmin", cmd_addadmin))
-    app.add_handler(CommandHandler("removeadmin", cmd_removeadmin))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.VIDEO, on_video))
