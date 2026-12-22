@@ -7,8 +7,9 @@ import shutil
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 import pikepdf
@@ -30,15 +31,18 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "8283878643"))
 PORT = int(os.environ.get("PORT", "10000"))
 MAX_PAGES_PER_JOB = 120
 MAX_TARGET_BYTES = 48 * 1024 * 1024
+RENDER_WORKERS = 4
+UPLOAD_CONCURRENCY = 2
 
 A4_RECT = fitz.paper_rect("a4")
 
-# Permanent admin registry (hardcoded in source)
 ADMINS: Dict[int, Dict[str, str]] = {
     OWNER_ID: {"name": "Owner", "username": "isurajsethh"},
     5472053812: {"name": "Admin 1", "username": ""},
     7799724380: {"name": "Admin 2", "username": ""},
 }
+
+EXECUTOR = ThreadPoolExecutor(max_workers=RENDER_WORKERS)
 
 
 @dataclass
@@ -130,52 +134,48 @@ def encode_image_bytes(im: Image.Image, fmt: str, target_bytes: Optional[int]) -
 
     if target_bytes is None:
         buf = io.BytesIO()
-        kwargs = {"optimize": True}
+        kwargs = {"optimize": False}
         if pil_fmt in {"JPEG", "WEBP"}:
-            kwargs["quality"] = 95
+            kwargs["quality"] = 92
         im.save(buf, format=pil_fmt, **kwargs)
         return buf.getvalue()
 
     if pil_fmt in {"JPEG", "WEBP"}:
-        lo, hi = 15, 96
+        lo, hi = 20, 95
         best: Optional[bytes] = None
-        for _ in range(5):
+        for _ in range(4):
             mid = (lo + hi) // 2
             buf = io.BytesIO()
-            im.save(buf, format=pil_fmt, quality=mid, optimize=True)
+            im.save(buf, format=pil_fmt, quality=mid, optimize=False)
             data = buf.getvalue()
             if len(data) <= target_bytes:
                 best = data
                 lo = mid + 1
             else:
                 hi = mid - 1
-        scale = 0.85
-        cur = im
-        while best is None and scale >= 0.35:
-            cur = im.resize(
-                (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
-                Image.Resampling.LANCZOS,
-            )
-            buf = io.BytesIO()
-            cur.save(buf, format=pil_fmt, quality=72, optimize=True)
-            if len(buf.getvalue()) <= target_bytes:
-                best = buf.getvalue()
-                break
-            scale -= 0.15
         if best is None:
             buf = io.BytesIO()
-            cur.save(buf, format=pil_fmt, quality=38, optimize=True)
+            im.save(buf, format=pil_fmt, quality=45, optimize=False)
             best = buf.getvalue()
-        if len(best) < target_bytes and (target_bytes - len(best)) <= 2 * 1024 * 1024:
-            best = best + (b"\x00" * (target_bytes - len(best)))
         return best
 
     buf = io.BytesIO()
-    im.save(buf, format=pil_fmt, optimize=True)
-    data = buf.getvalue()
-    if target_bytes > len(data) and (target_bytes - len(data)) <= 2 * 1024 * 1024:
-        data = data + (b"\x00" * (target_bytes - len(data)))
-    return data
+    im.save(buf, format=pil_fmt, optimize=False)
+    return buf.getvalue()
+
+
+def render_single_page_sync(pdf_path: str, page_idx: int, dpi: int, target_bytes: Optional[int]) -> Tuple[int, bytes]:
+    doc = fitz.open(pdf_path)
+    try:
+        page = doc[page_idx]
+        mat = fitz.Matrix(dpi / 72, dpi / 72)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        fmt = "JPEG" if target_bytes is not None else "PNG"
+        data = encode_image_bytes(img, fmt, target_bytes)
+        return page_idx, data
+    finally:
+        doc.close()
 
 
 def adjust_image_file(img_path: str, out_path: str, fmt: str, target_bytes: Optional[int]) -> str:
@@ -321,7 +321,7 @@ async def format_admins_boxes(context: ContextTypes.DEFAULT_TYPE) -> List[str]:
 
 async def wait_if_paused(session: UserSession) -> bool:
     while session.paused and not session.cancelled:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.3)
     return not session.cancelled
 
 
@@ -329,13 +329,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return
     session = get_session(update.effective_user.id)
-    session.cleanup()
+    if not session.busy:
+        session.cleanup()
     await update.message.reply_text(
         "✨ <b>Mr. Sanskari DocBot</b>\n"
         "• <i>Photo → A4 Full-HD PDF</i> (no quality picker)\n"
-        "• <i>PDF → HD Photos</i> (fast stream + live progress)\n"
-        "• <i>Video → High-Quality MP3</i> (auto-clear)\n"
-        "• <b>Zero-Storage:</b> <i>temp files auto-deleted after every job</i>",
+        "• <i>PDF → HD Photos</i> (download/render first, then upload)\n"
+        "• <i>Video → High-Quality MP3</i> (download first, then upload)\n"
+        "• <b>Zero-Storage:</b> <i>temp files deleted only after 100% completion</i>",
         parse_mode="HTML",
         reply_markup=start_keyboard(),
     )
@@ -379,7 +380,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session = get_session(update.effective_user.id)
     session.cancelled = True
     session.paused = False
-    await update.message.reply_text("⏹️ <b>Stopping task & clearing temp files...</b>", parse_mode="HTML")
+    await update.message.reply_text("⏹️ <b>Stopping after current step & cleaning temp files...</b>", parse_mode="HTML")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -398,11 +399,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "show_admins":
         boxes = await format_admins_boxes(context)
-        await query.message.reply_text(
-            "👥 <b>Admins List</b>\n\n" + "\n\n".join(boxes),
-            parse_mode="HTML",
-        )
+        await query.message.reply_text("👥 <b>Admins List</b>\n\n" + "\n\n".join(boxes), parse_mode="HTML")
     elif data == "clear_all":
+        if session.busy:
+            await query.message.reply_text("⏳ <b>Active job chal raha hai. Pehle /stop karein ya completion ka wait karein.</b>", parse_mode="HTML")
+            return
         session.cleanup()
         await query.message.reply_text("🧹 <b>Temp files cleared.</b>", parse_mode="HTML", reply_markup=start_keyboard())
     elif data == "mode_photo_pdf":
@@ -458,14 +459,18 @@ async def deliver_final_pdf(message, session: UserSession, password: Optional[st
         return
     session.busy = True
     session.task_name = "Photo -> A4 HD PDF"
-    status_msg = await message.reply_text("⚡ <b>Building A4 Full-HD PDF...</b>", parse_mode="HTML")
+    status_msg = await message.reply_text("📥 <b>Downloading & Building A4 Full-HD PDF...</b>", parse_mode="HTML")
     try:
         out_pdf = os.path.join(session.work_dir, "output_a4_hd.pdf")
-        build_a4_hd_pdf(session.photos, out_pdf, session.target_bytes)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(EXECUTOR, build_a4_hd_pdf, session.photos, out_pdf, session.target_bytes)
         send_path = out_pdf
         if password:
             locked_path = os.path.join(session.work_dir, "output_a4_hd_locked.pdf")
-            send_path = lock_pdf(out_pdf, locked_path, password)
+            send_path = await loop.run_in_executor(EXECUTOR, lock_pdf, out_pdf, locked_path, password)
+
+        # Download/build finished -> switch status message strictly to Upload
+        await status_msg.edit_text("📤 <b>Uploading A4 Full-HD PDF...</b>", parse_mode="HTML")
         size_kb = os.path.getsize(send_path) / 1024
         with open(send_path, "rb") as f:
             await message.reply_document(
@@ -474,7 +479,7 @@ async def deliver_final_pdf(message, session: UserSession, password: Optional[st
                 caption=f"✨ <b>A4 Full-HD PDF</b> • <i>{size_kb:.1f} KB</i>",
                 parse_mode="HTML",
             )
-        await status_msg.edit_text("✅ <b>Done! Auto-cleared.</b>", parse_mode="HTML")
+        await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
     finally:
         session.cleanup()
 
@@ -484,74 +489,121 @@ async def send_pdf_pages_fast(message, session: UserSession, target_bytes: Optio
     session.paused = False
     session.cancelled = False
     session.task_name = "PDF -> HD Photos"
-    doc = fitz.open(session.pdf_path)
-    total = min(len(doc), MAX_PAGES_PER_JOB)
-    mat = fitz.Matrix(300 / 72, 300 / 72)
 
+    with fitz.open(session.pdf_path) as doc:
+        total = min(len(doc), MAX_PAGES_PER_JOB)
+
+    dpi = 300 if total <= 40 else 220
+    ext = "jpg" if target_bytes is not None else "png"
+
+    # STEP 1: Download/Render ONLY (no upload message yet)
     status_msg = await message.reply_text(
-        f"⚡ <b>Live Processing: PDF to HD Photos</b>\n"
+        f"📥 <b>Downloading & Rendering HD Pages</b>\n"
         f"Progress: <code>[{make_bar(0, total)}]</code> <b>0%</b>\n"
-        f"📄 Page: <b>0/{total}</b> • 🎯 <i>300 DPI HD</i>",
+        f"📄 Rendered: <b>0/{total}</b> • 🎯 <i>{dpi} DPI HD</i>",
         parse_mode="HTML",
     )
 
+    loop = asyncio.get_running_loop()
+    rendered: List[Optional[bytes]] = [None] * total
+    done_count = 0
     t0 = time.monotonic()
     last_edit = t0
-    sent_bytes = 0
 
     try:
-        for idx in range(total):
+        futures = [
+            loop.run_in_executor(EXECUTOR, render_single_page_sync, session.pdf_path, idx, dpi, target_bytes)
+            for idx in range(total)
+        ]
+        for fut in asyncio.as_completed(futures):
             if not await wait_if_paused(session):
                 await status_msg.edit_text("⏹️ <b>Stopped & cleaned.</b>", parse_mode="HTML")
                 return
-
-            pix = doc[idx].get_pixmap(matrix=mat, alpha=False)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            data = encode_image_bytes(img, "PNG", target_bytes)
-            sent_bytes += len(data)
-
-            bio = io.BytesIO(data)
-            bio.name = f"page_{idx+1}_of_{total}.png"
-            await message.reply_document(
-                document=bio,
-                filename=bio.name,
-                caption=f"📄 <b>Page {idx+1}/{total}</b> • <i>{len(data)/1024:.1f} KB</i>",
-                parse_mode="HTML",
-            )
+            idx, data = await fut
+            rendered[idx] = data
+            done_count += 1
+            session.progress_text = f"Download/Render: {done_count}/{total}"
 
             now = time.monotonic()
-            pct = int(((idx + 1) / total) * 100)
-            elapsed = max(0.01, now - t0)
-            speed_mb = (sent_bytes / (1024 * 1024)) / elapsed
-            eta = int((elapsed / (idx + 1)) * (total - (idx + 1)))
-            session.progress_text = f"{pct}% ({idx+1}/{total}) • {speed_mb:.2f} MB/s • ETA {eta}s"
-
-            if (now - last_edit >= 1.2) or (idx + 1 == total):
+            if (now - last_edit >= 1.0) or (done_count == total):
+                pct = int((done_count / total) * 100)
+                speed_mb = (sum(len(x) for x in rendered if x) / (1024 * 1024)) / max(0.01, now - t0)
                 try:
                     await status_msg.edit_text(
-                        f"⚡ <b>Live Processing: PDF to HD Photos</b>\n"
-                        f"Progress: <code>[{make_bar(idx+1, total)}]</code> <b>{pct}%</b>\n"
-                        f"📄 Page: <b>{idx+1}/{total}</b> • 🎯 <i>300 DPI HD</i>\n"
-                        f"🚀 Speed: <b>{speed_mb:.2f} MB/s</b> • ⏱️ ETA: <b>{eta}s</b>\n"
-                        f"🛡️ <i>Zero-Storage: Auto-Delete Active</i>",
+                        f"📥 <b>Downloading & Rendering HD Pages</b>\n"
+                        f"Progress: <code>[{make_bar(done_count, total)}]</code> <b>{pct}%</b>\n"
+                        f"📄 Rendered: <b>{done_count}/{total}</b> • 🎯 <i>{dpi} DPI HD</i>\n"
+                        f"🚀 Speed: <b>{speed_mb:.2f} MB/s</b>",
                         parse_mode="HTML",
                     )
                 except Exception:
                     pass
                 last_edit = now
 
-            await asyncio.sleep(0.02)
+        # STEP 2: Now 100% downloaded/rendered -> switch same status message to Upload ONLY
+        sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
+        uploaded = 0
+        u_start = time.monotonic()
+        u_last = u_start
+        u_bytes = 0
 
         try:
             await status_msg.edit_text(
-                f"✅ <b>Sabhi {total} Pages Full-HD PNG bhej diye gaye!</b>\n"
-                f"🧹 <i>Zero-Storage: Auto-cleared.</i>",
+                f"📤 <b>Uploading HD Photos</b>\n"
+                f"Progress: <code>[{make_bar(0, total)}]</code> <b>0%</b>\n"
+                f"📄 Uploaded: <b>0/{total}</b>",
                 parse_mode="HTML",
             )
         except Exception:
             pass
+
+        async def upload_one(i: int, payload: bytes) -> None:
+            nonlocal uploaded, u_bytes, u_last
+            async with sem:
+                if not await wait_if_paused(session):
+                    return
+                bio = io.BytesIO(payload)
+                bio.name = f"page_{i+1}_of_{total}.{ext}"
+                await message.reply_document(
+                    document=bio,
+                    filename=bio.name,
+                    caption=f"📄 <b>Page {i+1}/{total}</b> • <i>{len(payload)/1024:.1f} KB</i>",
+                    parse_mode="HTML",
+                )
+                uploaded += 1
+                u_bytes += len(payload)
+                session.progress_text = f"Uploading: {uploaded}/{total}"
+                now = time.monotonic()
+                if (now - u_last >= 1.2) or (uploaded == total):
+                    pct = int((uploaded / total) * 100)
+                    speed_mb = (u_bytes / (1024 * 1024)) / max(0.01, now - u_start)
+                    eta = int(((now - u_start) / max(1, uploaded)) * (total - uploaded))
+                    try:
+                        await status_msg.edit_text(
+                            f"📤 <b>Uploading HD Photos</b>\n"
+                            f"Progress: <code>[{make_bar(uploaded, total)}]</code> <b>{pct}%</b>\n"
+                            f"📄 Uploaded: <b>{uploaded}/{total}</b>\n"
+                            f"🚀 Speed: <b>{speed_mb:.2f} MB/s</b> • ⏱️ ETA: <b>{eta}s</b>",
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+                    u_last = now
+
+        tasks = [asyncio.create_task(upload_one(i, rendered[i] or b"")) for i in range(total)]
+        await asyncio.gather(*tasks)
+        rendered.clear()
+
+        if session.cancelled:
+            await status_msg.edit_text("⏹️ <b>Stopped & cleaned.</b>", parse_mode="HTML")
+            return
+
+        await status_msg.edit_text(
+            f"✅ <b>100% Complete! Sabhi {total} HD photos bhej diye gaye.</b>\n"
+            f"🧹 <i>Zero-Storage: Temp files permanently deleted.</i>",
+            parse_mode="HTML",
+        )
     finally:
-        doc.close()
         session.cleanup()
 
 
@@ -565,10 +617,10 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     session.paused = False
     session.cancelled = False
     session.task_name = "Video -> MP3"
-    session.progress_text = "Downloading video..."
     work_dir = session.ensure_dir()
-    status_msg = await update.message.reply_text("🎵 <b>Extracting High-Quality MP3...</b>", parse_mode="HTML")
 
+    # STEP 1: Download ONLY
+    status_msg = await update.message.reply_text("📥 <b>Downloading Video...</b>", parse_mode="HTML")
     try:
         video = update.message.video or update.message.document
         tg_file = await video.get_file()
@@ -580,6 +632,8 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await status_msg.edit_text("⏹️ <b>Stopped & cleaned.</b>", parse_mode="HTML")
             return
 
+        # STEP 2: Convert & Upload ONLY (after download 100%)
+        await status_msg.edit_text("📤 <b>Converting & Uploading 320kbps MP3...</b>", parse_mode="HTML")
         ffmpeg_exe, _, _ = static_ffmpeg.run.get_or_fetch_platform_executables_else_raise()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg_exe,
@@ -598,7 +652,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await proc.wait()
 
         if session.cancelled or not os.path.exists(out_mp3):
-            await status_msg.edit_text("⏹️ <b>Cancelled / failed & cleaned.</b>", parse_mode="HTML")
+            await status_msg.edit_text("⏹️ <b>Cancelled & cleaned.</b>", parse_mode="HTML")
             return
 
         size_mb = os.path.getsize(out_mp3) / (1024 * 1024)
@@ -609,7 +663,7 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 caption=f"🎵 <b>High-Quality MP3 (320kbps)</b> • <i>{size_mb:.2f} MB</i>",
                 parse_mode="HTML",
             )
-        await status_msg.edit_text("✅ <b>MP3 sent! Auto-cleared.</b>", parse_mode="HTML")
+        await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
     finally:
         session.cleanup()
 
@@ -656,7 +710,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     prev_mode = session.mode
-    session.cleanup()
+    if not session.busy:
+        session.cleanup()
     work_dir = session.ensure_dir()
     pdf_path = os.path.join(work_dir, "input.pdf")
     tg_file = await doc.get_file()
@@ -701,9 +756,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text("<i>Valid size daalein (e.g. 60kb, 2mb, 12mb, ya Skip).</i>", parse_mode="HTML")
             return
         session.busy = True
+        status_msg = await update.message.reply_text("📥 <b>Processing Image...</b>", parse_mode="HTML")
         try:
             out_img = os.path.join(session.work_dir, f"converted.{session.img_format.lower()}")
             adjust_image_file(session.photos[0], out_img, session.img_format, parsed)
+            await status_msg.edit_text("📤 <b>Uploading Converted Image...</b>", parse_mode="HTML")
             with open(out_img, "rb") as f:
                 await update.message.reply_document(
                     document=f,
@@ -711,6 +768,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     caption=f"✨ <b>{session.img_format}</b> • <i>{os.path.getsize(out_img)/1024:.1f} KB</i>",
                     parse_mode="HTML",
                 )
+            await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
         finally:
             session.cleanup()
 
@@ -719,11 +777,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     elif session.mode == "lock_only_wait_pwd":
         session.busy = True
+        status_msg = await update.message.reply_text("📥 <b>Locking PDF...</b>", parse_mode="HTML")
         try:
             out_pdf = os.path.join(session.work_dir, "locked.pdf")
             lock_pdf(session.pdf_path, out_pdf, text)
+            await status_msg.edit_text("📤 <b>Uploading Locked PDF...</b>", parse_mode="HTML")
             with open(out_pdf, "rb") as f:
                 await update.message.reply_document(document=f, filename="locked.pdf", caption="🔒 <b>PDF Locked!</b>", parse_mode="HTML")
+            await status_msg.edit_text("✅ <b>100% Complete! Temp files deleted.</b>", parse_mode="HTML")
         finally:
             session.cleanup()
 
