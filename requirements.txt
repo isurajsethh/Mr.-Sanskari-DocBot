@@ -1,5 +1,5 @@
 python-telegram-bot==21.6
 PyMuPDF
 Pillow==10.4.0
-pikepdf==9.1.1
+pikepdf
 aiohttp==3.10.10
